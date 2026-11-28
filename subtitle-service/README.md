@@ -11,17 +11,27 @@ Python + FastAPI + SQLite。只做**稿/拆段登记、稿钟→节目钟调整�
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-SUBTITLE_DB=/tmp/sub.db .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
-# 测试（含协作并发/撤回/采纳竞争/重启持久化）
+SUBTITLE_DB=/tmp/sub.db VAULT_DIR=/var/lib/subtitle/vault \
+  .venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000
+# 独立部署的密稿备份服务（可与主服务分开运行/分开保管磁盘）
+VAULT_DIR=/var/lib/subtitle/vault \
+  .venv/bin/uvicorn app.backup_service:app --host 0.0.0.0 --port 8001
+# 测试（含协作并发/撤回/采纳竞争/重启持久化/密稿加密粉碎/崩溃恢复）
 .venv/bin/python -m pytest -q
 # 按需求叙事走一遍完整流程
 .venv/bin/python scripts/smoke.py
 ```
 
+环境变量：`SUBTITLE_DB` 主工作区 SQLite；`VAULT_DIR` 密稿保管目录
+（主密钥 `master.key`、撤回墓碑 `tombstones.db`、`backups/` 下的独立备份
+文件）。默认 `VAULT_DIR` 取主库同目录下的 `vault/`。**主密钥文件应与主库、
+备份文件分开存放并严格限制权限（服务自动以 0600 创建）；丢失 KEK 后所有
+密稿都无法解密。**
+
 已有数据库可直接沿用：启动时幂等建表并**只增列**迁移（`splits.live_version`、
-`batch_items.snap_text`），不删除、不改写既有稿件/批记录。草稿按需用
-`POST /splits/{id}/draft` 为拆段建立（取建立时的直播稿文字为初版）；老库中的
-既有拆段同样按此方式获得草稿。
+`batch_items.snap_text`、新增 `secret_docs` 表），不删除、不改写既有稿件/批
+记录。草稿按需用 `POST /splits/{id}/draft` 为拆段建立（取建立时的直播稿
+文字为初版）；老库中的既有拆段同样按此方式获得草稿。
 
 ## 领域模型
 
@@ -192,6 +202,77 @@ POST /splits/{sid}/adopt
 
 确认只认当前批编号，且拆段状态单向迁移（FREE→FROZEN→CONFIRMED，交回时
 FROZEN→FREE），跨窗口迟到回执不可能把同一字幕重复算成两次播出。
+
+## 播前密稿托管
+
+独立于直播稿与协作草稿的一套收存/撤回/备份恢复机制，沿用 Python、FastAPI、
+SQLite，不依赖外部账号系统。
+
+### 加密粉碎模型（撤回为何不可还原）
+
+* **逐稿 DEK**：每次收存生成一把独立的 32 字节内容密钥，AES-256-GCM 加密
+  原文；即使两份密稿文字完全相同，密文、DEK、编号也各自独立，可分别撤回。
+* **KEK 包装**：DEK 由独立主密钥文件 `vault/master.key`（0600）以
+  AES-256-GCM 包装后入库。主库与所有备份文件里只有密文、nonce、wrapped DEK，
+  从不出现原文。
+* **撤回即销毁密钥材料**：撤回一个编号时——
+  1. 先在与主库**独立的墓碑库** `vault/tombstones.db` 落撤回记录（编号、节目、
+     收存/撤回时间、操作人、原文 sha256；不含原文）；
+  2. 主库事务内把该编号的 `ciphertext/nonce/wrapped_dek` 清空，只留元数据；
+  3. 逐份备份文件删除该编号密文并 `VACUUM`，物理回收含旧密文的页；
+  4. 主库执行 `wal_checkpoint(TRUNCATE)` + `VACUUM`，WAL/空闲页也不残留。
+
+  撤回成功后，即使拿到 KEK 也没有该编号的 DEK/密文可解——**密码学上不可
+  还原**，而不只是接口隐藏。管理边界为本部署的持久工作区与备份资料（含服务
+  保管的中间文件）；使用者先前自行另存的副本、磁盘物理残留不在此列。
+* **墓碑抗替换**：墓碑独立于主库。主库文件被旧拷贝替换、服务重启后，启动
+  对账（`SecretService.reconcile`，也可由备份服务 `POST /admin/reconcile`
+  触发）会按墓碑重新强制执行撤回：补回"仅元数据"的撤回行、重新抹净所有
+  备份。撤回未返回成功时，对同一编号重试是幂等的。
+
+### 备份与恢复
+
+```
+POST /secret-backups                       # 建工作区备份 → 稳定备份编号
+GET  /secret-backups/{bid}                 # 备份清单（只有编号，无原文）
+POST /secret-backups/{bid}/restore         # 仅允许在空工作区恢复
+```
+
+* 备份是 `vault/backups/<备份编号>.db` 的**独立 SQLite 文件**，经
+  `.staging/` 临时文件 + 原子 rename 发布，可脱离主库单独保管/下载（见
+  备份服务 `GET /backups/{bid}/download`）。
+* 恢复是某一备份时点的快照：只含备份当时已收存的密稿，**备份之后才收存的
+  不进入恢复结果**；编号保持不变，不会把一份恢复成两份。
+* 已全局撤回的编号为例外：只恢复编号、所属节目、收存与撤回时间，**不交付
+  原文**（读取返回 410）。恢复旧备份不能覆盖撤回决定——恢复时全局墓碑优先
+  于备份内密文。
+* 恢复在单个主库事务内完成：要么整份快照一次可用，要么明确 409 报错、工作区
+  原样不动，读请求不可能看到只恢复了一部分的状态。非空工作区拒绝恢复。
+* 撤回后备份编号仍可用于恢复同批中的其他密稿；同批未撤回密稿不受影响。
+
+### 崩溃与并发
+
+写操作由主库全局写锁 + vault 复合排他锁（进程内 RLock，跨进程可重入
+flock）串行化；备份/墓碑库用 DELETE 日志模式并保证连接关闭，不留持锁的
+空闲事务。`app/faults.py` 提供注入点，测试以子进程 `os._exit(77)` 模拟
+备份/撤回/恢复途中硬退出，验证：重启不复活原文、不产生重复密稿、撤回可
+重试、半成品备份只留在 staging 并在启动时清理。
+
+### 密稿端点
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/programs/{pid}/secrets` | 按节目收存一份原文，返回稳定密稿编号 |
+| GET  | `/programs/{pid}/secrets` | 节目下密稿编号与状态（不含原文） |
+| GET  | `/secrets/{doc_id}` | 按编号取原文；已撤回返回 410 + 元数据 |
+| POST | `/secrets/{doc_id}/withdraw` | 全局撤回（加密粉碎），幂等可重试 |
+| POST | `/secret-backups` | 创建工作区备份，返回备份编号 |
+| GET  | `/secret-backups/{bid}` | 备份清单与墓碑信息 |
+| POST | `/secret-backups/{bid}/restore` | 空工作区恢复（撤回编号只给元数据） |
+
+独立备份服务（`app/backup_service.py`，默认端口 8001）另有
+`GET /backups`、`GET /backups/{bid}`、`GET /backups/{bid}/download`、
+`GET /tombstones`、`POST /admin/reconcile`。
 
 ## 主要端点一览
 

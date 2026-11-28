@@ -1,20 +1,24 @@
 """直播字幕服务 HTTP 层。
 
 不做语音识别、不渲染视频；只管理稿/拆段、稿钟→节目钟调整、半开放播出窗
-与固定批的发出/回执/交回，并提供制片查询。
+与固定批的发出/回执/交回，并提供制片查询。另有与直播稿/协作草稿独立的
+播前密稿托管（收存/按编号取原文/全局撤回/工作区备份与恢复）。
 """
 from __future__ import annotations
 
 import os
 import sqlite3
 import sys
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field, model_validator
 
-from . import collab, timing
+from . import collab, secrets_store, timing
+from .crypto import CryptoBox, MasterKeyUnavailable, load_or_create_key
 from .db import Database
+from .vault import VaultStore
 
 # --------------------------------------------------------------------------- #
 # 请求模型
@@ -141,17 +145,61 @@ class AdoptIn(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# 密稿托管请求模型
+# --------------------------------------------------------------------------- #
+
+
+class SecretDepositIn(BaseModel):
+    text: str = Field(min_length=1)
+    operator: str = Field(default="duty-producer", min_length=1)
+
+
+class SecretWithdrawIn(BaseModel):
+    operator: str = Field(default="duty-producer", min_length=1)
+
+
+# --------------------------------------------------------------------------- #
 # 应用工厂
 # --------------------------------------------------------------------------- #
 
 
-def create_app(db_path: str | None = None) -> FastAPI:
+def create_app(db_path: str | None = None,
+               vault_dir: str | None = None,
+               vault: VaultStore | None = None,
+               reconcile_on_startup: bool = True) -> FastAPI:
     app = FastAPI(title="直播字幕服务", version="1.0.0")
     db = Database(db_path)
     app.state.db = db
 
+    if vault_dir is None:
+        vault_dir = os.environ.get(
+            "VAULT_DIR",
+            os.path.join(os.path.dirname(os.path.abspath(db.path)), "vault"),
+        )
+    app.state.vault = vault if vault is not None else VaultStore(vault_dir)
+    key_path = os.path.join(vault_dir, "master.key")
+    try:
+        app.state.crypto = CryptoBox(load_or_create_key(key_path))
+    except MasterKeyUnavailable as exc:
+        raise RuntimeError(str(exc)) from exc
+    app.state.secrets = secrets_store.SecretService(
+        db, app.state.vault, app.state.crypto
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        # 重启即对账：清理崩溃残留 staging，强制执行墓碑中的撤回决定
+        if reconcile_on_startup:
+            _app.state.secrets.reconcile()
+        yield
+
+    app.router.lifespan_context = lifespan
+
     def get_db() -> Database:
         return app.state.db
+
+    def get_secrets() -> secrets_store.SecretService:
+        return app.state.secrets
 
     # ------------------------------------------------------------------ #
     # 序列化辅助
@@ -774,6 +822,54 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "survives": timing.split_survives(sp, skips),
             })
         return {"program_id": pid, "items": items}
+
+    # ------------------------------------------------------------------ #
+    # 播前密稿托管（独立于直播稿与协作草稿）
+    # ------------------------------------------------------------------ #
+
+    @app.post("/programs/{pid}/secrets", status_code=201)
+    def deposit_secret(pid: int, body: SecretDepositIn,
+                       s: secrets_store.SecretService = Depends(get_secrets)):
+        """按节目收存一份密稿原文，返回稳定的密稿编号。
+
+        每次收存都生成独立 DEK；同文字的两份密稿编号不同、可分别撤回。
+        """
+        return s.deposit(pid, body.text, body.operator)
+
+    @app.get("/programs/{pid}/secrets")
+    def list_secrets(pid: int,
+                     s: secrets_store.SecretService = Depends(get_secrets)):
+        return s.list_docs(pid)
+
+    @app.get("/secrets/{doc_id}")
+    def get_secret(doc_id: int,
+                   s: secrets_store.SecretService = Depends(get_secrets)):
+        """按编号取原文；已全局撤回返回 410，只给编号/节目/收存与撤回时间。"""
+        return s.get_doc(doc_id)
+
+    @app.post("/secrets/{doc_id}/withdraw")
+    def withdraw_secret(doc_id: int, body: SecretWithdrawIn,
+                        s: secrets_store.SecretService = Depends(get_secrets)):
+        """全局撤回：主库与所有备份资料中的原文材料同步销毁，可安全重试。"""
+        return s.withdraw(doc_id, body.operator)
+
+    @app.post("/secret-backups", status_code=201)
+    def create_secret_backup(
+            s: secrets_store.SecretService = Depends(get_secrets)):
+        """创建一份工作区备份（仅密文），返回稳定备份编号。"""
+        return s.create_backup()
+
+    @app.get("/secret-backups/{backup_id}")
+    def get_secret_backup(backup_id: str,
+                          s: secrets_store.SecretService = Depends(get_secrets)):
+        return s.get_backup(backup_id)
+
+    @app.post("/secret-backups/{backup_id}/restore")
+    def restore_secret_backup(
+            backup_id: str,
+            s: secrets_store.SecretService = Depends(get_secrets)):
+        """在空工作区恢复备份；已撤回编号只恢复元数据，不交付原文。"""
+        return s.restore(backup_id)
 
     return app
 

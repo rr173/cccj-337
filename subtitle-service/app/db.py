@@ -181,6 +181,25 @@ CREATE TABLE IF NOT EXISTS draft_versions (
     UNIQUE(draft_id, version)
 );
 
+-- ------------------------------------------------------------------ --
+-- 播前密稿托管：独立于直播稿与协作草稿，表内**只有密文**，从不存原文
+-- ------------------------------------------------------------------ --
+
+CREATE TABLE IF NOT EXISTS secret_docs (
+    id             INTEGER PRIMARY KEY,          -- 稳定密稿编号（恢复后保持不变）
+    program_id     INTEGER NOT NULL REFERENCES programs(id),
+    content_sha256 TEXT NOT NULL,                -- 原文 sha256（审计/完整性，不去重）
+    ciphertext     TEXT,                         -- 撤回后为 NULL（加密粉碎）
+    nonce          TEXT,
+    wrapped_dek    TEXT,                         -- 被 KEK 包装的逐稿 DEK
+    -- ACTIVE=可凭编号取原文；WITHDRAWN=全局撤回，原文不可由任何保留资料还原
+    status         TEXT NOT NULL DEFAULT 'ACTIVE'
+                       CHECK (status IN ('ACTIVE', 'WITHDRAWN')),
+    deposited_at   TEXT NOT NULL,
+    withdrawn_at   TEXT,
+    withdrawn_by   TEXT NOT NULL DEFAULT ''
+);
+
 INSERT OR IGNORE INTO accounts(username, role, display_name) VALUES
     ('alice',    'editor',   '编辑甲'),
     ('bob',      'editor',   '编辑乙'),
@@ -199,6 +218,8 @@ CREATE INDEX IF NOT EXISTS idx_draft_items_doc ON draft_items(draft_id, ord);
 CREATE INDEX IF NOT EXISTS idx_draft_items_op ON draft_items(op_id);
 CREATE INDEX IF NOT EXISTS idx_draft_del_item ON draft_delete_targets(item_id);
 CREATE INDEX IF NOT EXISTS idx_draft_versions_doc ON draft_versions(draft_id, version);
+CREATE INDEX IF NOT EXISTS idx_secret_docs_prog ON secret_docs(program_id);
+CREATE INDEX IF NOT EXISTS idx_secret_docs_stat ON secret_docs(status);
 """
 
 _write_lock = threading.RLock()

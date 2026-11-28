@@ -140,4 +140,62 @@ race = c.post(f"/splits/{csid}/adopt", json={
 assert race.status_code == 409
 print("协作草稿: 初版 abcd → 撤回删除后 abXcd，采纳版本3 aXd；竞争采纳 409")
 
+# --------------------------------------------------------------------------- #
+# 播前密稿托管：收存 → 备份 → 撤回（加密粉碎）→ 空工作区恢复
+# --------------------------------------------------------------------------- #
+pid2 = c.post("/programs", json={
+    "code": "NEWS02", "name": "叫停的特别节目", "grid_ms": 1000,
+    "anchor_script": 0, "anchor_program": 0,
+}).json()["program_id"]
+
+# 按节目收存两份；即使文字完全相同，也是两个独立编号、两把独立 DEK
+same_text = "头条密稿：今晚的嘉宾名单"
+g1 = c.post(f"/programs/{pid2}/secrets",
+            json={"text": same_text, "operator": "值班制片"}).json()["doc_id"]
+g2 = c.post(f"/programs/{pid2}/secrets",
+            json={"text": same_text, "operator": "值班制片"}).json()["doc_id"]
+g3 = c.post(f"/programs/{pid2}/secrets",
+            json={"text": "另一条可以继续读的密稿"}).json()["doc_id"]
+assert g1 != g2 != g3
+assert c.get(f"/secrets/{g1}").json()["text"] == same_text
+
+# 工作区备份（独立于主库的备份文件，只有密文）
+backup = c.post("/secret-backups").json()
+bid = backup["backup_id"]
+print(f"工作区备份: {bid}，含 {backup['doc_count']} 份密稿（仅密文）")
+
+# 备份之后才收存的密稿：不会进入任何该备份的恢复结果
+g4 = c.post(f"/programs/{pid2}/secrets",
+            json={"text": "备份之后才收存，恢复时不该出现"}).json()["doc_id"]
+
+# 撤回 g1：主库与全部备份资料同步加密粉碎，可安全重试
+w = c.post(f"/secrets/{g1}/withdraw", json={"operator": "值班制片"})
+assert w.status_code == 200 and w.json()["status"] == "WITHDRAWN"
+assert c.post(f"/secrets/{g1}/withdraw", json={}).json()["idempotent"] is True
+assert c.get(f"/secrets/{g1}").status_code == 410          # 只给元数据
+assert c.get(f"/secrets/{g2}").json()["text"] == same_text  # 同文字另一份不受影响
+
+# 主工作区"丢失"：新库 + 同一备份保管资料，在空工作区按备份编号恢复
+# （演示与主服务一同部署的备份服务保管同一份 vault 资料）
+app2 = create_app("/tmp/smoke_subtitle_restored.db", app.state.vault.root)
+c2 = TestClient(app2)
+with c2:
+    r = c2.post(f"/secret-backups/{bid}/restore")
+    assert r.status_code == 200, r.text
+    print("恢复结果:", r.json())
+    # 备份点之后的 g4 不在；撤回的 g1 只恢复元数据；g2/g3 原文可读
+    assert c2.get(f"/secrets/{g4}").status_code == 404
+    assert c2.get(f"/secrets/{g1}").status_code == 410
+    assert c2.get(f"/secrets/{g2}").json()["text"] == same_text
+    assert c2.get(f"/secrets/{g3}").json()["text"] == "另一条可以继续读的密稿"
+
+# 字节级取证：撤回稿原文字节不存在于服务保留的任何持久资料中
+needle = same_text.encode("utf-8")
+import pathlib
+retained = list(pathlib.Path(app.state.vault.root).rglob("*")) + \
+           [pathlib.Path("/tmp/smoke_subtitle.db")]
+leaks = [str(p) for p in retained if p.is_file() and needle in p.read_bytes()]
+assert not leaks, f"撤回原文仍可从保留资料还原: {leaks}"
+print(f"取证扫描: 撤回稿原文字节在 {len(retained)} 份保留资料中均不可还原")
+
 print("\nSMOKE OK")
