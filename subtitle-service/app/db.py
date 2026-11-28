@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS splits (
     s_start      INTEGER NOT NULL,
     s_end        INTEGER NOT NULL,
     text         TEXT NOT NULL,
+    -- 直播稿版本：直接改稿、制片采纳各推进一次；用于采纳时的乐观并发校验
+    live_version INTEGER NOT NULL DEFAULT 1,
     -- FREE=仍可更正；FROZEN=在已发出（未交回）的批中；CONFIRMED=已播入证据
     status       TEXT NOT NULL DEFAULT 'FREE',
     window_id    INTEGER REFERENCES windows(id),
@@ -91,6 +93,8 @@ CREATE TABLE IF NOT EXISTS batches (
 CREATE TABLE IF NOT EXISTS batch_items (
     batch_id INTEGER NOT NULL REFERENCES batches(id),
     split_id INTEGER NOT NULL REFERENCES splits(id),
+    -- 批发出时的文字快照：批一旦发出，文字不再随草稿/直播稿变化
+    snap_text TEXT,
     PRIMARY KEY (batch_id, split_id)
 );
 
@@ -104,12 +108,97 @@ CREATE TABLE IF NOT EXISTS receipts (
     created_at  TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- ------------------------------------------------------------------ --
+-- 多人协作草稿
+-- ------------------------------------------------------------------ --
+
+CREATE TABLE IF NOT EXISTS accounts (
+    username     TEXT PRIMARY KEY,
+    role         TEXT NOT NULL CHECK (role IN ('editor', 'producer')),
+    display_name TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS drafts (
+    id              INTEGER PRIMARY KEY,
+    split_id        INTEGER NOT NULL UNIQUE REFERENCES splits(id),
+    program_id      INTEGER NOT NULL REFERENCES programs(id),
+    line_id         INTEGER NOT NULL REFERENCES lines(id),
+    current_version INTEGER NOT NULL DEFAULT 1,
+    created_at      TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS draft_ops (
+    id            INTEGER PRIMARY KEY,
+    draft_id      INTEGER NOT NULL REFERENCES drafts(id),
+    editor        TEXT NOT NULL REFERENCES accounts(username),
+    op_no         TEXT NOT NULL,                 -- 编辑自己的操作号
+    kind          TEXT NOT NULL CHECK (kind IN ('INSERT', 'DELETE', 'REVOKE')),
+    base_version  INTEGER NOT NULL,
+    result_version INTEGER NOT NULL,
+    -- INSERT/DELETE 可被其作者撤回；REVOKE 本身为 APPLIED，不可再撤回
+    status        TEXT NOT NULL DEFAULT 'ACTIVE',
+    payload_hash  TEXT NOT NULL,
+    payload_json  TEXT NOT NULL,
+    -- INSERT 专用
+    insert_text   TEXT,
+    position      INTEGER,
+    left_anchor   INTEGER,                       -- 0=稿首，>0=draft_items.id
+    right_anchor  INTEGER,                       -- -1=稿尾，>0=draft_items.id
+    -- DELETE 专用
+    del_length    INTEGER,
+    -- REVOKE 专用
+    revoke_target INTEGER REFERENCES draft_ops(id),
+    created_at    TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(draft_id, editor, op_no)
+);
+
+-- 草稿中的字符身份。原始字符 op_id 为 NULL；插入字符记录贡献它的操作。
+CREATE TABLE IF NOT EXISTS draft_items (
+    id           INTEGER PRIMARY KEY,
+    draft_id     INTEGER NOT NULL REFERENCES drafts(id),
+    ord          INTEGER NOT NULL,               -- 全序（含已隐藏字符）
+    char         TEXT NOT NULL,
+    op_id        INTEGER REFERENCES draft_ops(id),
+    origin_index INTEGER
+);
+
+-- 一次删除遮住的字符身份（可在撤回时按集合恢复）
+CREATE TABLE IF NOT EXISTS draft_delete_targets (
+    op_id   INTEGER NOT NULL REFERENCES draft_ops(id),
+    item_id INTEGER NOT NULL REFERENCES draft_items(id),
+    PRIMARY KEY (op_id, item_id)
+);
+
+-- 每个被接受的操作留下一个完整版本（文字 + 当时可见字符身份顺序）
+CREATE TABLE IF NOT EXISTS draft_versions (
+    id          INTEGER PRIMARY KEY,
+    draft_id    INTEGER NOT NULL REFERENCES drafts(id),
+    version     INTEGER NOT NULL,
+    text        TEXT NOT NULL,
+    visible_ids TEXT NOT NULL,                   -- JSON 数组，码点顺序
+    op_id       INTEGER REFERENCES draft_ops(id),-- 初版为 NULL
+    created_at  TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(draft_id, version)
+);
+
+INSERT OR IGNORE INTO accounts(username, role, display_name) VALUES
+    ('alice',    'editor',   '编辑甲'),
+    ('bob',      'editor',   '编辑乙'),
+    ('carol',    'editor',   '编辑丙'),
+    ('dana',     'editor',   '编辑丁'),
+    ('producer', 'producer', '制片');
+
 CREATE INDEX IF NOT EXISTS idx_splits_prog   ON splits(program_id);
 CREATE INDEX IF NOT EXISTS idx_splits_stat   ON splits(program_id, status);
 CREATE INDEX IF NOT EXISTS idx_lines_prog    ON lines(program_id);
 CREATE INDEX IF NOT EXISTS idx_skips_prog    ON skips(program_id);
 CREATE INDEX IF NOT EXISTS idx_anchors_prog  ON anchors(program_id);
 CREATE INDEX IF NOT EXISTS idx_windows_prog  ON windows(program_id, p_start);
+CREATE INDEX IF NOT EXISTS idx_draft_ops_doc ON draft_ops(draft_id, result_version);
+CREATE INDEX IF NOT EXISTS idx_draft_items_doc ON draft_items(draft_id, ord);
+CREATE INDEX IF NOT EXISTS idx_draft_items_op ON draft_items(op_id);
+CREATE INDEX IF NOT EXISTS idx_draft_del_item ON draft_delete_targets(item_id);
+CREATE INDEX IF NOT EXISTS idx_draft_versions_doc ON draft_versions(draft_id, version);
 """
 
 _write_lock = threading.RLock()
@@ -129,8 +218,28 @@ class Database:
         if self._fresh:
             self._conn.executescript(_SCHEMA)
         else:
-            # 老库上幂等建表
+            # 老库上幂等建表 + 增量补列，保留既有内容
             self._conn.executescript(_SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """对既有数据库做只增不改的迁移。"""
+        cols = {r["name"] for r in self._conn.execute(
+            "PRAGMA table_info(splits)").fetchall()}
+        if "live_version" not in cols:
+            self._conn.execute(
+                "ALTER TABLE splits ADD COLUMN live_version INTEGER NOT NULL DEFAULT 1"
+            )
+        batch_item_cols = {r["name"] for r in self._conn.execute(
+            "PRAGMA table_info(batch_items)").fetchall()}
+        if "snap_text" not in batch_item_cols:
+            self._conn.execute("ALTER TABLE batch_items ADD COLUMN snap_text TEXT")
+        # 老批没有文字快照：以迁移时的拆段文字补一次，此后批文字不再漂移
+        self._conn.execute(
+            """UPDATE batch_items SET snap_text=(
+                   SELECT text FROM splits WHERE splits.id=batch_items.split_id)
+               WHERE snap_text IS NULL"""
+        )
 
     @property
     def conn(self) -> sqlite3.Connection:

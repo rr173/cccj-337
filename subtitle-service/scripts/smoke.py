@@ -102,4 +102,42 @@ assert rep["counts"] == {"confirmed": 3, "issued": 0, "correctable": 0, "cut": 2
 ids = [s["split_id"] for s in rep["confirmed_on_air"]]
 assert len(ids) == len(set(ids))  # 无重复计算
 
+# --------------------------------------------------------------------------- #
+# 多人协作草稿（另一条**未发出**的台词，演示并发旧版本编辑 → 选择性撤回 → 采纳）
+# --------------------------------------------------------------------------- #
+line("N5", 4000, 5000, ["abcd"])
+c_draft_split = c.get(f"/programs/{pid}/lines").json()["lines"][-1]["splits"][0]
+csid = c_draft_split["split_id"]
+dd = c.post(f"/splits/{csid}/draft", json={"editor": "alice"}).json()
+did = dd["draft_id"]
+assert dd["text"] == "abcd"
+
+# 甲在初版删 "bc"；乙同时基于初版在 b|c 间插 "X" → aXd
+ad = c.post(f"/drafts/{did}/delete", json={
+    "editor": "alice", "op_no": "a-del", "base_version": 1,
+    "start": 1, "end": 3}).json()
+c.post(f"/drafts/{did}/insert", json={
+    "editor": "bob", "op_no": "b-ins", "base_version": 1,
+    "position": 2, "text": "X"})
+assert c.get(f"/drafts/{did}").json()["text"] == "aXd"
+# 甲撤回自己的删除 → abXcd（乙的 X 与丙后续编辑都不被抹掉）
+c.post(f"/drafts/{did}/revoke", json={
+    "editor": "alice", "op_no": "a-rev", "target_op": ad["op_id"]})
+assert c.get(f"/drafts/{did}").json()["text"] == "abXcd"
+
+# 制片把草稿版本 3（aXd）采纳到直播稿（预期直播稿版本 1）
+live0 = c.get(f"/splits/{csid}/live").json()
+adopted = c.post(f"/splits/{csid}/adopt", json={
+    "draft_id": did, "draft_version": 3,
+    "expected_live_version": live0["live_version"], "producer": "producer"})
+assert adopted.status_code == 200, adopted.text
+assert adopted.json()["text"] == "aXd"          # 恰好等于所选草稿版本
+assert c.get(f"/drafts/{did}").json()["text"] == "abXcd"  # 草稿不被反向覆盖
+# 同一预期版本的竞争采纳被拒
+race = c.post(f"/splits/{csid}/adopt", json={
+    "draft_id": did, "draft_version": 4,
+    "expected_live_version": live0["live_version"], "producer": "producer"})
+assert race.status_code == 409
+print("协作草稿: 初版 abcd → 撤回删除后 abXcd，采纳版本3 aXd；竞争采纳 409")
+
 print("\nSMOKE OK")

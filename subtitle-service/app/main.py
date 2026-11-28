@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Response
 from pydantic import BaseModel, Field, model_validator
 
-from . import timing
+from . import collab, timing
 from .db import Database
 
 # --------------------------------------------------------------------------- #
@@ -103,6 +103,44 @@ class BatchRef(BaseModel):
 
 
 # --------------------------------------------------------------------------- #
+# 协作请求模型
+# --------------------------------------------------------------------------- #
+
+
+class DraftCreate(BaseModel):
+    editor: str = Field(min_length=1)
+
+
+class InsertIn(BaseModel):
+    editor: str = Field(min_length=1)
+    op_no: str = Field(min_length=1)
+    base_version: int = Field(ge=1)
+    position: int = Field(ge=0)
+    text: str = Field(min_length=1)
+
+
+class DeleteIn(BaseModel):
+    editor: str = Field(min_length=1)
+    op_no: str = Field(min_length=1)
+    base_version: int = Field(ge=1)
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+
+
+class RevokeIn(BaseModel):
+    editor: str = Field(min_length=1)
+    op_no: str = Field(min_length=1)
+    target_op: int = Field(gt=0)
+
+
+class AdoptIn(BaseModel):
+    draft_id: int = Field(gt=0)
+    draft_version: int = Field(ge=1)
+    expected_live_version: int = Field(ge=1)
+    producer: str = Field(min_length=1)
+
+
+# --------------------------------------------------------------------------- #
 # 应用工厂
 # --------------------------------------------------------------------------- #
 
@@ -122,7 +160,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     def _batch_payload(conn, window_row, batch_row, reused: bool) -> dict[str, Any]:
         items = conn.execute(
             """SELECT s.id AS split_id, s.line_id, l.code AS line_code,
-                      s.idx, s.s_start, s.s_end, s.text
+                      s.idx, s.s_start, s.s_end,
+                      COALESCE(bi.snap_text, s.text) AS text
                FROM batch_items bi
                JOIN splits s ON s.id = bi.split_id
                JOIN lines l ON l.id = s.line_id
@@ -215,7 +254,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             rows = d.conn.execute(
                 """SELECT l.id AS line_id, l.code AS line_code, l.s_start, l.s_end,
                           s.id AS split_id, s.idx, s.s_start AS sp_start,
-                          s.s_end AS sp_end, s.text, s.status
+                          s.s_end AS sp_end, s.text, s.status, s.live_version
                    FROM lines l JOIN splits s ON s.line_id=l.id
                    WHERE l.program_id=?
                    ORDER BY l.s_start, s.idx""",
@@ -231,6 +270,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 "split_id": r["split_id"], "idx": r["idx"],
                 "s_start": r["sp_start"], "s_end": r["sp_end"],
                 "text": r["text"], "status": r["status"],
+                "live_version": r["live_version"],
             })
         return {"lines": list(lines.values())}
 
@@ -300,10 +340,15 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     409,
                     f"拆段 {split_id} 已{row['status']}，内容不可回写",
                 )
-            conn.execute("UPDATE splits SET text=? WHERE id=?",
-                         (body.text, split_id))
-        return {"split_id": split_id, "text": body.text}
-
+            conn.execute(
+                "UPDATE splits SET text=?, live_version=live_version+1 WHERE id=?",
+                (body.text, split_id),
+            )
+            live_version = conn.execute(
+                "SELECT live_version FROM splits WHERE id=?", (split_id,)
+            ).fetchone()["live_version"]
+        return {"split_id": split_id, "text": body.text,
+                "live_version": live_version}
     # ------------------------------------------------------------------ #
     # 播出窗 / 固定批协议
     # ------------------------------------------------------------------ #
@@ -388,8 +433,9 @@ def create_app(db_path: str | None = None) -> FastAPI:
                     (timing.ST_FROZEN, window_row["id"], batch_id, sp.id),
                 )
                 conn.execute(
-                    "INSERT INTO batch_items(batch_id,split_id) VALUES(?,?)",
-                    (batch_id, sp.id),
+                    "INSERT INTO batch_items(batch_id,split_id,snap_text) "
+                    "VALUES(?,?,?)",
+                    (batch_id, sp.id, sp.text),
                 )
             batch_row = conn.execute(
                 "SELECT * FROM batches WHERE id=?", (batch_id,)
@@ -506,6 +552,132 @@ def create_app(db_path: str | None = None) -> FastAPI:
                          "UNPLAYED_RETURN", True, body.detail)
         return {"window_id": window_id, "status": timing.W_RETURNED,
                 "accepted": True}
+
+    # ------------------------------------------------------------------ #
+    # 多人协作草稿
+    # ------------------------------------------------------------------ #
+
+    @app.get("/accounts")
+    def list_accounts(d: Database = Depends(get_db)):
+        with d.lock():
+            rows = d.conn.execute(
+                "SELECT * FROM accounts ORDER BY role, username"
+            ).fetchall()
+        return {"accounts": [dict(r) for r in rows]}
+
+    @app.post("/splits/{split_id}/draft")
+    def open_draft(split_id: int, body: DraftCreate, response: Response,
+                   d: Database = Depends(get_db)):
+        """为拆段创建协作草稿：取其当前文字为初版；已存在则原样返回。"""
+        with d.lock(), d.tx() as conn:
+            collab.load_account(conn, body.editor, "editor")
+            split = conn.execute(
+                "SELECT * FROM splits WHERE id=?", (split_id,)
+            ).fetchone()
+            if split is None:
+                raise HTTPException(404, f"拆段 {split_id} 不存在")
+            draft, created = collab.create_draft(conn, split)
+            view = collab.draft_view(conn, draft)
+        response.status_code = 201 if created else 200
+        return {**view, "created": created}
+
+    @app.get("/programs/{pid}/drafts")
+    def list_drafts(pid: int, d: Database = Depends(get_db)):
+        with d.lock():
+            timing.load_program(d, pid)
+            rows = d.conn.execute(
+                "SELECT * FROM drafts WHERE program_id=? ORDER BY id", (pid,)
+            ).fetchall()
+            drafts = [collab.draft_view(d.conn, dict(r)) for r in rows]
+        return {"drafts": drafts}
+
+    @app.get("/drafts/{draft_id}")
+    def get_draft(draft_id: int, d: Database = Depends(get_db)):
+        with d.lock():
+            draft = collab.get_draft(d.conn, draft_id)
+            return collab.draft_view(d.conn, draft)
+
+    @app.get("/drafts/{draft_id}/versions")
+    def draft_versions(draft_id: int, d: Database = Depends(get_db)):
+        with d.lock():
+            return {"draft_id": draft_id,
+                    "versions": collab.list_versions(d.conn, draft_id)}
+
+    @app.get("/drafts/{draft_id}/versions/{version}")
+    def draft_version(draft_id: int, version: int,
+                      d: Database = Depends(get_db)):
+        with d.lock():
+            collab.get_draft(d.conn, draft_id)
+            row = collab.get_version(d.conn, draft_id, version)
+            return collab.version_view(d.conn, row)
+
+    @app.get("/drafts/{draft_id}/ops")
+    def draft_ops(draft_id: int, d: Database = Depends(get_db)):
+        with d.lock():
+            return {"draft_id": draft_id, "ops": collab.list_ops(d.conn, draft_id)}
+
+    @app.get("/splits/{split_id}/live")
+    def split_live(split_id: int, d: Database = Depends(get_db)):
+        """直播稿当前文字与版本（直接改稿/采纳都会推进 live_version）。"""
+        with d.lock():
+            row = d.conn.execute(
+                "SELECT * FROM splits WHERE id=?", (split_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, f"拆段 {split_id} 不存在")
+            draft = d.conn.execute(
+                "SELECT id FROM drafts WHERE split_id=?", (split_id,)
+            ).fetchone()
+        return {
+            "split_id": split_id,
+            "text": row["text"],
+            "live_version": row["live_version"],
+            "status": row["status"],
+            "window_id": row["window_id"],
+            "batch_id": row["batch_id"],
+            "draft_id": draft["id"] if draft else None,
+        }
+
+    @app.post("/drafts/{draft_id}/insert")
+    def draft_insert(draft_id: int, body: InsertIn, response: Response,
+                     d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            out = collab.submit_insert(
+                conn, draft_id, body.editor, body.op_no,
+                body.base_version, body.position, body.text,
+            )
+        response.status_code = 200 if out["idempotent"] else 201
+        return out
+
+    @app.post("/drafts/{draft_id}/delete")
+    def draft_delete(draft_id: int, body: DeleteIn, response: Response,
+                     d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            out = collab.submit_delete(
+                conn, draft_id, body.editor, body.op_no,
+                body.base_version, body.start, body.end,
+            )
+        response.status_code = 200 if out["idempotent"] else 201
+        return out
+
+    @app.post("/drafts/{draft_id}/revoke")
+    def draft_revoke(draft_id: int, body: RevokeIn, response: Response,
+                     d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            out = collab.submit_revoke(
+                conn, draft_id, body.editor, body.op_no, body.target_op,
+            )
+        response.status_code = 200 if out["idempotent"] else 201
+        return out
+
+    @app.post("/splits/{split_id}/adopt")
+    def adopt_draft(split_id: int, body: AdoptIn,
+                    d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            return collab.adopt(
+                conn, split_id, body.draft_id, body.draft_version,
+                body.expected_live_version, body.producer,
+            )
 
     # ------------------------------------------------------------------ #
     # 制片查询
