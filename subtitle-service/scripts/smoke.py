@@ -1,0 +1,105 @@
+"""按需求叙事走一遍完整流程（冒烟脚本）。"""
+import sys
+import os
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from fastapi.testclient import TestClient
+
+from app.main import create_app
+
+app = create_app("/tmp/smoke_subtitle.db")
+c = TestClient(app)
+
+pid = c.post("/programs", json={
+    "code": "LIVE01", "name": "晚间直播", "grid_ms": 1000,
+    "anchor_script": 0, "anchor_program": 0,
+}).json()["program_id"]
+
+
+def line(code, s0, s1, texts):
+    n = len(texts)
+    step = (s1 - s0) // n
+    splits = [{"idx": i, "text": t,
+               "s_start": s0 + i * step,
+               "s_end": s0 + (i + 1) * step if i < n - 1 else s1}
+              for i, t in enumerate(texts)]
+    r = c.post(f"/programs/{pid}/lines",
+               json={"code": code, "s_start": s0, "s_end": s1, "splits": splits})
+    assert r.status_code == 201, r.text
+
+
+# 稿钟 0~4000 共 4 条台词
+line("N1", 0, 1000, ["开场"])
+line("N2", 1000, 2000, ["口播甲", "口播乙"])
+line("N3", 2000, 3000, ["第三段"])
+line("N4", 3000, 4000, ["收尾"])
+
+# 主播跳过稿钟 [1200,1800)：切断 N2 的两个拆段（1000~1500 / 1500~2000 各被咬）
+r = c.post(f"/programs/{pid}/skips", json={"s_start": 1200, "s_end": 1800})
+assert r.status_code == 201, r.text
+
+# 迟到口播更正（还未发批）
+sid = c.get(f"/programs/{pid}/lines").json()["lines"][0]["splits"][0]["split_id"]
+assert c.patch(f"/splits/{sid}", json={"text": "开场（更正）"}).status_code == 200
+
+# 窗 W1=[0,1000) 拿固定批；跳过之后 N3 稿钟2000 -> 节目钟1400，落不进 W1
+w1 = c.post(f"/programs/{pid}/windows", json={"p_start": 0, "p_end": 1000}).json()
+print("W1 批内容:", [(i["text"], i["p_start"], i["p_end"]) for i in w1["items"]])
+assert [i["text"] for i in w1["items"]] == ["开场（更正）"]
+
+# 重试 W1：同一个固定批
+w1r = c.post(f"/programs/{pid}/windows", json={"p_start": 0, "p_end": 1000})
+assert w1r.status_code == 200 and w1r.json()["batch_id"] == w1["batch_id"]
+
+# 下一窗 W2=[1000,2000) 先报已播（W1 回执迟到）
+w2 = c.post(f"/programs/{pid}/windows", json={"p_start": 1000, "p_end": 2000}).json()
+print("W2 批内容:", [(i["text"], i["p_start"], i["p_end"]) for i in w2["items"]])
+assert c.post(f"/windows/{w2['window_id']}/receipt",
+              json={"batch_id": w2["batch_id"]}).status_code == 200
+
+# W1 没回执 ≠ 未播：服务端不会自动释放，重试仍是原固定批，再补已播回执
+w1again = c.post(f"/programs/{pid}/windows", json={"p_start": 0, "p_end": 1000}).json()
+assert w1again["batch_id"] == w1["batch_id"] and w1again["window_status"] == "ISSUED"
+assert c.post(f"/windows/{w1['window_id']}/receipt",
+              json={"batch_id": w1["batch_id"]}).status_code == 200
+
+# 已播字幕一个字不能回写
+assert c.patch(f"/splits/{sid}", json={"text": "想改回"}).status_code == 409
+
+# 新锚点：稿钟3000 -> 节目钟2400（与 N3 已确认终点 2400 严格衔接，不回写已播）
+r = c.post(f"/programs/{pid}/anchors", json={"s_time": 3000, "p_time": 2400})
+assert r.status_code == 201, r.text
+# 任何会挪动已确认边界的锚点必须被拒
+r = c.post(f"/programs/{pid}/anchors", json={"s_time": 3000, "p_time": 1500})
+assert r.status_code == 409
+
+# W3 收"收尾"（映射到节目钟 [2400,3400)），发出后编码器证明完全未播并交回，再替换
+w3 = c.post(f"/programs/{pid}/windows", json={"p_start": 2000, "p_end": 3000}).json()
+print("W3 批内容:", [(i["text"], i["p_start"], i["p_end"]) for i in w3["items"]])
+assert [i["text"] for i in w3["items"]] == ["收尾"]
+assert c.post(f"/windows/{w3['window_id']}/return",
+              json={"batch_id": w3["batch_id"]}).status_code == 200
+# 交回后才能更正并替换
+end_sid = w3["items"][0]["split_id"]
+assert c.patch(f"/splits/{end_sid}", json={"text": "收尾（终版）"}).status_code == 200
+w3b = c.post(f"/programs/{pid}/windows", json={"p_start": 2000, "p_end": 3000}).json()
+assert w3b["batch_id"] != w3["batch_id"]
+assert w3b["items"][0]["text"] == "收尾（终版）"
+# 旧批编号回执不能确认替换后的内容
+assert c.post(f"/windows/{w3['window_id']}/receipt",
+              json={"batch_id": w3["batch_id"]}).status_code == 409
+assert c.post(f"/windows/{w3['window_id']}/receipt",
+              json={"batch_id": w3b["batch_id"]}).status_code == 200
+
+rep = c.get(f"/programs/{pid}/report").json()
+print("制片查询 counts:", rep["counts"])
+print("  已确认:", [s["text"] for s in rep["confirmed_on_air"]])
+print("  已发未确认:", [s["text"] for s in rep["issued_unconfirmed"]])
+print("  可更正:", [s["text"] for s in rep["correctable"]])
+print("  被跳过切断:", [s["text"] for s in rep["cut_by_skip"]])
+assert rep["counts"] == {"confirmed": 3, "issued": 0, "correctable": 0, "cut": 2}
+ids = [s["split_id"] for s in rep["confirmed_on_air"]]
+assert len(ids) == len(set(ids))  # 无重复计算
+
+print("\nSMOKE OK")

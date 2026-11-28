@@ -1,0 +1,611 @@
+"""直播字幕服务 HTTP 层。
+
+不做语音识别、不渲染视频；只管理稿/拆段、稿钟→节目钟调整、半开放播出窗
+与固定批的发出/回执/交回，并提供制片查询。
+"""
+from __future__ import annotations
+
+import os
+import sqlite3
+import sys
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException, Response
+from pydantic import BaseModel, Field, model_validator
+
+from . import timing
+from .db import Database
+
+# --------------------------------------------------------------------------- #
+# 请求模型
+# --------------------------------------------------------------------------- #
+
+
+class ProgramCreate(BaseModel):
+    code: str = Field(min_length=1)
+    name: str = Field(min_length=1)
+    grid_ms: int = Field(gt=0)
+    anchor_script: int = Field(ge=0)
+    anchor_program: int = Field(ge=0)
+
+
+class SplitIn(BaseModel):
+    idx: int = Field(ge=0)
+    s_start: int
+    s_end: int
+    text: str = Field(min_length=1)
+
+
+class LineIn(BaseModel):
+    code: str = Field(min_length=1)
+    s_start: int
+    s_end: int
+    splits: list[SplitIn]
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.s_start >= self.s_end:
+            raise ValueError("台词区间必须为正长度半开区间")
+        if not self.splits:
+            raise ValueError("台词至少要有一个独立字幕拆段")
+        ordered = sorted(self.splits, key=lambda x: x.s_start)
+        if ordered[0].s_start != self.s_start or ordered[-1].s_end != self.s_end:
+            raise ValueError("字幕拆段必须恰好铺满台词区间")
+        for sp in ordered:
+            if sp.s_start >= sp.s_end:
+                raise ValueError("拆段必须为正长度")
+        for a, b in zip(ordered, ordered[1:]):
+            if a.s_end != b.s_start:
+                raise ValueError("字幕拆段必须首尾相接、无缝无叠地铺满台词")
+        idxs = [sp.idx for sp in self.splits]
+        if len(set(idxs)) != len(idxs):
+            raise ValueError("拆段序号不能重复")
+        return self
+
+
+class SkipIn(BaseModel):
+    s_start: int
+    s_end: int
+    note: str = ""
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.s_start >= self.s_end:
+            raise ValueError("跳过段必须为正长度半开区间")
+        return self
+
+
+class AnchorIn(BaseModel):
+    s_time: int = Field(ge=0)
+    p_time: int = Field(ge=0)
+    note: str = ""
+
+
+class SplitPatch(BaseModel):
+    text: str = Field(min_length=1)
+
+
+class WindowIn(BaseModel):
+    p_start: int
+    p_end: int
+    note: str = ""
+
+    @model_validator(mode="after")
+    def _check(self):
+        if self.p_start >= self.p_end:
+            raise ValueError("播出窗必须为正长度半开区间")
+        return self
+
+
+class BatchRef(BaseModel):
+    batch_id: int = Field(gt=0)
+    detail: str = ""
+
+
+# --------------------------------------------------------------------------- #
+# 应用工厂
+# --------------------------------------------------------------------------- #
+
+
+def create_app(db_path: str | None = None) -> FastAPI:
+    app = FastAPI(title="直播字幕服务", version="1.0.0")
+    db = Database(db_path)
+    app.state.db = db
+
+    def get_db() -> Database:
+        return app.state.db
+
+    # ------------------------------------------------------------------ #
+    # 序列化辅助
+    # ------------------------------------------------------------------ #
+
+    def _batch_payload(conn, window_row, batch_row, reused: bool) -> dict[str, Any]:
+        items = conn.execute(
+            """SELECT s.id AS split_id, s.line_id, l.code AS line_code,
+                      s.idx, s.s_start, s.s_end, s.text
+               FROM batch_items bi
+               JOIN splits s ON s.id = bi.split_id
+               JOIN lines l ON l.id = s.line_id
+               WHERE bi.batch_id=?
+               ORDER BY s.s_start, s.id""",
+            (batch_row["id"],),
+        ).fetchall()
+        anchors = timing.load_anchors(db, window_row["program_id"])
+        skips = timing.load_skips(db, window_row["program_id"])
+        return {
+            "window_id": window_row["id"],
+            "batch_id": batch_row["id"],
+            "seq": batch_row["seq"],
+            "window_status": window_row["status"],
+            "p_start": window_row["p_start"],
+            "p_end": window_row["p_end"],
+            "reused": reused,
+            "items": [
+                {
+                    "split_id": r["split_id"],
+                    "line_id": r["line_id"],
+                    "line_code": r["line_code"],
+                    "idx": r["idx"],
+                    "s_start": r["s_start"],
+                    "s_end": r["s_end"],
+                    "p_start": timing.map_s_to_p(r["s_start"], anchors, skips),
+                    "p_end": timing.map_s_to_p(r["s_end"], anchors, skips),
+                    "text": r["text"],
+                }
+                for r in items
+            ],
+        }
+
+    def _current_batch(conn, window_id: int):
+        return conn.execute(
+            "SELECT * FROM batches WHERE window_id=? ORDER BY seq DESC LIMIT 1",
+            (window_id,),
+        ).fetchone()
+
+    def _log_receipt(conn, window_id, batch_id, kind, accepted, detail):
+        conn.execute(
+            """INSERT INTO receipts(window_id, batch_id, kind, accepted, detail)
+               VALUES(?,?,?,?,?)""",
+            (window_id, batch_id, kind, 1 if accepted else 0, detail),
+        )
+
+    # ------------------------------------------------------------------ #
+    # 节目与稿
+    # ------------------------------------------------------------------ #
+
+    @app.post("/programs", status_code=201)
+    def create_program(body: ProgramCreate, d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            try:
+                cur = conn.execute(
+                    """INSERT INTO programs(code,name,grid_ms,anchor_script,anchor_program)
+                       VALUES(?,?,?,?,?)""",
+                    (body.code, body.name, body.grid_ms,
+                     body.anchor_script, body.anchor_program),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, f"节目编号 {body.code} 已存在")
+            pid = cur.lastrowid
+        return {"program_id": pid}
+
+    @app.post("/programs/{pid}/lines", status_code=201)
+    def add_line(pid: int, body: LineIn, d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            timing.load_program(d, pid)  # 404 校验
+            try:
+                cur = conn.execute(
+                    "INSERT INTO lines(program_id,code,s_start,s_end) VALUES(?,?,?,?)",
+                    (pid, body.code, body.s_start, body.s_end),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, f"台词编号 {body.code} 已存在")
+            line_id = cur.lastrowid
+            for sp in sorted(body.splits, key=lambda x: x.s_start):
+                conn.execute(
+                    """INSERT INTO splits(line_id,program_id,idx,s_start,s_end,text)
+                       VALUES(?,?,?,?,?,?)""",
+                    (line_id, pid, sp.idx, sp.s_start, sp.s_end, sp.text),
+                )
+        return {"line_id": line_id, "split_count": len(body.splits)}
+
+    @app.get("/programs/{pid}/lines")
+    def list_lines(pid: int, d: Database = Depends(get_db)):
+        with d.lock():
+            timing.load_program(d, pid)
+            rows = d.conn.execute(
+                """SELECT l.id AS line_id, l.code AS line_code, l.s_start, l.s_end,
+                          s.id AS split_id, s.idx, s.s_start AS sp_start,
+                          s.s_end AS sp_end, s.text, s.status
+                   FROM lines l JOIN splits s ON s.line_id=l.id
+                   WHERE l.program_id=?
+                   ORDER BY l.s_start, s.idx""",
+                (pid,),
+            ).fetchall()
+        lines: dict[int, dict] = {}
+        for r in rows:
+            line = lines.setdefault(r["line_id"], {
+                "line_id": r["line_id"], "line_code": r["line_code"],
+                "s_start": r["s_start"], "s_end": r["s_end"], "splits": [],
+            })
+            line["splits"].append({
+                "split_id": r["split_id"], "idx": r["idx"],
+                "s_start": r["sp_start"], "s_end": r["sp_end"],
+                "text": r["text"], "status": r["status"],
+            })
+        return {"lines": list(lines.values())}
+
+    # ------------------------------------------------------------------ #
+    # 调整：跳过段 / 锚点
+    # ------------------------------------------------------------------ #
+
+    @app.post("/programs/{pid}/skips", status_code=201)
+    def add_skip(pid: int, body: SkipIn, d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            program = timing.load_program(d, pid)
+            cur_anchors = timing.load_anchors(d, pid, program)
+            cur_skips = timing.load_skips(d, pid)
+            splits = timing.load_splits(d, pid)
+            windows = timing.load_windows(d, pid)
+            new_skip = timing.Skip(body.s_start, body.s_end, body.note)
+            cand_skips = sorted(cur_skips + [new_skip], key=lambda k: k.s_start)
+            timing.validate_adjustment(
+                cur_anchors, cur_skips, cur_anchors, cand_skips, splits, windows
+            )
+            cur = conn.execute(
+                "INSERT INTO skips(program_id,s_start,s_end,note) VALUES(?,?,?,?)",
+                (pid, body.s_start, body.s_end, body.note),
+            )
+            skip_id = cur.lastrowid
+        return {"skip_id": skip_id}
+
+    @app.post("/programs/{pid}/anchors", status_code=201)
+    def add_anchor(pid: int, body: AnchorIn, d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            program = timing.load_program(d, pid)
+            cur_anchors = timing.load_anchors(d, pid, program)
+            cur_skips = timing.load_skips(d, pid)
+            if any(a.s_time == body.s_time for a in cur_anchors):
+                raise HTTPException(409, f"稿钟 {body.s_time} 上已存在锚点")
+            splits = timing.load_splits(d, pid)
+            windows = timing.load_windows(d, pid)
+            new_anchor = timing.Anchor(body.s_time, body.p_time, body.note)
+            cand_anchors = sorted(cur_anchors + [new_anchor], key=lambda a: a.s_time)
+            timing.validate_adjustment(
+                cur_anchors, cur_skips, cand_anchors, cur_skips, splits, windows
+            )
+            try:
+                cur = conn.execute(
+                    "INSERT INTO anchors(program_id,s_time,p_time,note) VALUES(?,?,?,?)",
+                    (pid, body.s_time, body.p_time, body.note),
+                )
+            except sqlite3.IntegrityError:
+                raise HTTPException(409, f"稿钟 {body.s_time} 上已存在锚点")
+            anchor_id = cur.lastrowid
+        return {"anchor_id": anchor_id}
+
+    # ------------------------------------------------------------------ #
+    # 迟到口播更正：只改仍可更正拆段的文字
+    # ------------------------------------------------------------------ #
+
+    @app.patch("/splits/{split_id}")
+    def correct_split(split_id: int, body: SplitPatch, d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM splits WHERE id=?", (split_id,)
+            ).fetchone()
+            if row is None:
+                raise HTTPException(404, f"拆段 {split_id} 不存在")
+            if row["status"] != timing.ST_FREE:
+                raise HTTPException(
+                    409,
+                    f"拆段 {split_id} 已{row['status']}，内容不可回写",
+                )
+            conn.execute("UPDATE splits SET text=? WHERE id=?",
+                         (body.text, split_id))
+        return {"split_id": split_id, "text": body.text}
+
+    # ------------------------------------------------------------------ #
+    # 播出窗 / 固定批协议
+    # ------------------------------------------------------------------ #
+
+    @app.post("/programs/{pid}/windows")
+    def request_window(pid: int, body: WindowIn, response: Response,
+                       d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            program = timing.load_program(d, pid)
+            grid = program["grid_ms"]
+            if body.p_start % grid != 0 or body.p_end % grid != 0:
+                raise HTTPException(
+                    422, f"播出窗边界必须按网格 {grid}ms 对齐"
+                )
+
+            existing = conn.execute(
+                "SELECT * FROM windows WHERE program_id=? AND p_start=? AND p_end=?",
+                (pid, body.p_start, body.p_end),
+            ).fetchone()
+
+            if existing is not None and existing["status"] in timing.LOCKED_WINDOW_STATES:
+                # 同一播出窗有未交回的批：重试/重复请求返回同一个固定批
+                batch_row = _current_batch(conn, existing["id"])
+                response.status_code = 200
+                return _batch_payload(conn, existing, batch_row, reused=True)
+
+            anchors = timing.load_anchors(d, pid, program)
+            skips = timing.load_skips(d, pid)
+
+            # 与已锁定窗冲突检查（半开，相邻允许）
+            for w in timing.load_windows(d, pid):
+                if w.status not in timing.LOCKED_WINDOW_STATES:
+                    continue
+                if body.p_start < w.p_end and w.p_start < body.p_end:
+                    raise HTTPException(409, f"与已锁定播出窗#{w.id} 重叠")
+
+            if existing is not None:
+                # 此前已交回（完全未播）的同界窗：获准替换，复用窗记录、发新批
+                window_row = existing
+                conn.execute(
+                    "UPDATE windows SET status=?, note=? WHERE id=?",
+                    (timing.W_ISSUED, body.note, window_row["id"]),
+                )
+                window_row = conn.execute(
+                    "SELECT * FROM windows WHERE id=?", (window_row["id"],)
+                ).fetchone()
+                seq = (_current_batch(conn, window_row["id"])["seq"] or 0) + 1
+                reused = False
+                status_code_note = "replaced-after-return"
+            else:
+                cur = conn.execute(
+                    "INSERT INTO windows(program_id,p_start,p_end,note) VALUES(?,?,?,?)",
+                    (pid, body.p_start, body.p_end, body.note),
+                )
+                window_row = conn.execute(
+                    "SELECT * FROM windows WHERE id=?", (cur.lastrowid,)
+                ).fetchone()
+                seq = 1
+                reused = False
+                status_code_note = ""
+
+            batch_cur = conn.execute(
+                "INSERT INTO batches(program_id,window_id,seq,note) VALUES(?,?,?,?)",
+                (pid, window_row["id"], seq, status_code_note),
+            )
+            batch_id = batch_cur.lastrowid
+
+            # 归属规则：拆段映射后的节目钟起点落在本半开窗 [p_start,p_end) 内
+            picked = []
+            for sp in timing.load_splits(d, pid):
+                if sp.status != timing.ST_FREE:
+                    continue
+                if not timing.split_survives(sp, skips):
+                    continue
+                p0 = timing.map_s_to_p(sp.s_start, anchors, skips)
+                if body.p_start <= p0 < body.p_end:
+                    picked.append((sp, p0))
+            for sp, _ in picked:
+                conn.execute(
+                    """UPDATE splits SET status=?, window_id=?, batch_id=?
+                       WHERE id=?""",
+                    (timing.ST_FROZEN, window_row["id"], batch_id, sp.id),
+                )
+                conn.execute(
+                    "INSERT INTO batch_items(batch_id,split_id) VALUES(?,?)",
+                    (batch_id, sp.id),
+                )
+            batch_row = conn.execute(
+                "SELECT * FROM batches WHERE id=?", (batch_id,)
+            ).fetchone()
+            payload = _batch_payload(conn, window_row, batch_row, reused=reused)
+        response.status_code = 201
+        return payload
+
+    @app.get("/programs/{pid}/windows")
+    def list_windows(pid: int, d: Database = Depends(get_db)):
+        with d.lock():
+            timing.load_program(d, pid)
+            rows = d.conn.execute(
+                """SELECT w.*, (SELECT MAX(seq) FROM batches b WHERE b.window_id=w.id) AS seq
+                   FROM windows w WHERE w.program_id=? ORDER BY w.p_start""",
+                (pid,),
+            ).fetchall()
+        return {"windows": [dict(r) for r in rows]}
+
+    @app.get("/windows/{window_id}")
+    def get_window(window_id: int, d: Database = Depends(get_db)):
+        with d.lock(), d.tx() as conn:
+            window_row = conn.execute(
+                "SELECT * FROM windows WHERE id=?", (window_id,)
+            ).fetchone()
+            if window_row is None:
+                raise HTTPException(404, f"播出窗 {window_id} 不存在")
+            batch_row = _current_batch(conn, window_id)
+            return _batch_payload(conn, window_row, batch_row, reused=True)
+
+    @app.post("/windows/{window_id}/receipt")
+    def played_receipt(window_id: int, body: BatchRef, d: Database = Depends(get_db)):
+        """明确"已播"回执。只有与当前批编号相符、且窗未交回时才入播出证据。"""
+        with d.lock(), d.tx() as conn:
+            window_row = conn.execute(
+                "SELECT * FROM windows WHERE id=?", (window_id,)
+            ).fetchone()
+            if window_row is None:
+                raise HTTPException(404, f"播出窗 {window_id} 不存在")
+            batch_row = _current_batch(conn, window_id)
+
+            if window_row["status"] == timing.W_CONFIRMED:
+                if batch_row and body.batch_id == batch_row["id"]:
+                    _log_receipt(conn, window_id, body.batch_id,
+                                 "PLAYED", True, "幂等重复回执：" + body.detail)
+                    return {"window_id": window_id, "status": timing.W_CONFIRMED,
+                            "accepted": True, "idempotent": True}
+                _log_receipt(conn, window_id, body.batch_id,
+                             "PLAYED", False, "旧批回执，窗已确认新批")
+                raise HTTPException(409, "与批编号不符的旧回执不能确认当前内容")
+
+            if window_row["status"] == timing.W_RETURNED:
+                _log_receipt(conn, window_id, body.batch_id,
+                             "PLAYED", False, "批已证明完全未播并交回")
+                raise HTTPException(409, "该批已明确证明完全未播并交回，不能再确认已播")
+
+            # ISSUED
+            if not batch_row or body.batch_id != batch_row["id"]:
+                _log_receipt(conn, window_id, body.batch_id,
+                             "PLAYED", False, "批编号与当前固定批不符")
+                raise HTTPException(409, "回执批编号与该窗当前固定批不符，拒绝确认")
+
+            conn.execute(
+                "UPDATE windows SET status=? WHERE id=?",
+                (timing.W_CONFIRMED, window_id),
+            )
+            conn.execute(
+                "UPDATE splits SET status=? WHERE window_id=? AND status=?",
+                (timing.ST_CONFIRMED, window_id, timing.ST_FROZEN),
+            )
+            _log_receipt(conn, window_id, body.batch_id,
+                         "PLAYED", True, body.detail)
+        return {"window_id": window_id, "status": timing.W_CONFIRMED,
+                "accepted": True}
+
+    @app.post("/windows/{window_id}/return")
+    def return_batch(window_id: int, body: BatchRef, d: Database = Depends(get_db)):
+        """编码器明确证明某批**完全未播**并交回；交回后该窗才能被替换。"""
+        with d.lock(), d.tx() as conn:
+            window_row = conn.execute(
+                "SELECT * FROM windows WHERE id=?", (window_id,)
+            ).fetchone()
+            if window_row is None:
+                raise HTTPException(404, f"播出窗 {window_id} 不存在")
+            batch_row = _current_batch(conn, window_id)
+
+            if window_row["status"] == timing.W_RETURNED:
+                if batch_row and body.batch_id == batch_row["id"]:
+                    return {"window_id": window_id, "status": timing.W_RETURNED,
+                            "accepted": True, "idempotent": True}
+                raise HTTPException(409, "交回批编号与该窗批记录不符")
+
+            if window_row["status"] == timing.W_CONFIRMED:
+                _log_receipt(conn, window_id, body.batch_id,
+                             "UNPLAYED_RETURN", False, "窗已入播出证据，拒绝交回")
+                raise HTTPException(409, "窗已凭明确已播回执入播出证据，不能交回")
+
+            if not batch_row or body.batch_id != batch_row["id"]:
+                _log_receipt(conn, window_id, body.batch_id,
+                             "UNPLAYED_RETURN", False, "批编号不符，拒绝交回")
+                raise HTTPException(409, "交回批编号与该窗当前固定批不符")
+
+            # 释放该批拆段，使其重新可更正/可被后续批收录
+            conn.execute(
+                """UPDATE splits SET status=?, window_id=NULL, batch_id=NULL
+                   WHERE batch_id=?""",
+                (timing.ST_FREE, body.batch_id),
+            )
+            conn.execute(
+                "UPDATE windows SET status=? WHERE id=?",
+                (timing.W_RETURNED, window_id),
+            )
+            _log_receipt(conn, window_id, body.batch_id,
+                         "UNPLAYED_RETURN", True, body.detail)
+        return {"window_id": window_id, "status": timing.W_RETURNED,
+                "accepted": True}
+
+    # ------------------------------------------------------------------ #
+    # 制片查询
+    # ------------------------------------------------------------------ #
+
+    def _split_view(conn, r, anchors, skips) -> dict[str, Any]:
+        return {
+            "split_id": r["id"],
+            "line_id": r["line_id"],
+            "line_code": r["line_code"],
+            "idx": r["idx"],
+            "s_start": r["s_start"],
+            "s_end": r["s_end"],
+            "p_start": timing.map_s_to_p(r["s_start"], anchors, skips),
+            "p_end": timing.map_s_to_p(r["s_end"], anchors, skips),
+            "text": r["text"],
+            "status": r["status"],
+            "window_id": r["window_id"],
+            "batch_id": r["batch_id"],
+        }
+
+    @app.get("/programs/{pid}/report")
+    def producer_report(pid: int, d: Database = Depends(get_db)):
+        """分四类呈现：画面已确认显示 / 已发未确认 / 仍可更正 / 被跳过切断。
+
+        每个拆段在任一时刻只有一个状态，且确认只认当前批，跨窗迟到回执
+        不可能把同一字幕内容重复算成两次播出。
+        """
+        with d.lock():
+            program = timing.load_program(d, pid)
+            anchors = timing.load_anchors(d, pid, program)
+            skips = timing.load_skips(d, pid)
+            rows = d.conn.execute(
+                """SELECT s.*, l.code AS line_code FROM splits s
+                   JOIN lines l ON l.id=s.line_id
+                   WHERE s.program_id=? ORDER BY s.s_start, s.id""",
+                (pid,),
+            ).fetchall()
+
+        confirmed, issued, correctable, cut = [], [], [], []
+        for r in rows:
+            view = _split_view(d.conn, r, anchors, skips)
+            if r["status"] == timing.ST_CONFIRMED:
+                confirmed.append(view)
+            elif r["status"] == timing.ST_FROZEN:
+                issued.append(view)
+            elif timing.split_survives(timing.Split(**{
+                    k: r[k] for k in
+                    ("id", "line_id", "idx", "s_start", "s_end",
+                     "text", "status", "window_id", "batch_id")}), skips):
+                correctable.append(view)
+            else:
+                cut.append(view)
+
+        all_ids = [v["split_id"] for bucket in (confirmed, issued, correctable, cut)
+                   for v in bucket]
+        assert len(all_ids) == len(set(all_ids)), "拆段被重复归类"
+        return {
+            "program_id": pid,
+            "confirmed_on_air": confirmed,
+            "issued_unconfirmed": issued,
+            "correctable": correctable,
+            "cut_by_skip": cut,
+            "counts": {
+                "confirmed": len(confirmed),
+                "issued": len(issued),
+                "correctable": len(correctable),
+                "cut": len(cut),
+            },
+        }
+
+    @app.get("/programs/{pid}/schedule")
+    def schedule(pid: int, d: Database = Depends(get_db)):
+        """仍可更正拆段按当前映射排出的节目钟时刻（供更正/排窗参考）。"""
+        with d.lock():
+            program = timing.load_program(d, pid)
+            anchors = timing.load_anchors(d, pid, program)
+            skips = timing.load_skips(d, pid)
+            rows = d.conn.execute(
+                """SELECT s.*, l.code AS line_code FROM splits s
+                   JOIN lines l ON l.id=s.line_id
+                   WHERE s.program_id=? ORDER BY s.s_start, s.id""",
+                (pid,),
+            ).fetchall()
+        items = []
+        for r in rows:
+            if r["status"] != timing.ST_FREE:
+                continue
+            sp = timing.Split(**{k: r[k] for k in
+                                 ("id", "line_id", "idx", "s_start", "s_end",
+                                  "text", "status", "window_id", "batch_id")})
+            items.append({
+                **_split_view(d.conn, r, anchors, skips),
+                "survives": timing.split_survives(sp, skips),
+            })
+        return {"program_id": pid, "items": items}
+
+    return app
+
+
+# uvicorn app.main:app 直接启动时装配默认应用；测试/库内 import 不落盘建库。
+if "uvicorn" in sys.modules or os.environ.get("SUBTITLE_AUTO_APP") == "1":
+    app = create_app()
