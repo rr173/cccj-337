@@ -1,6 +1,7 @@
 """按需求叙事走一遍完整流程（冒烟脚本）。"""
 import sys
 import os
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -8,7 +9,11 @@ from fastapi.testclient import TestClient
 
 from app.main import create_app
 
-app = create_app("/tmp/smoke_subtitle.db")
+# 每次用独立临时工作区与 vault，脚本可反复运行、互不残留
+SMOKE_DIR = tempfile.mkdtemp(prefix="smoke_subtitle-")
+SMOKE_DB = os.path.join(SMOKE_DIR, "smoke.db")
+
+app = create_app(SMOKE_DB)
 c = TestClient(app)
 
 pid = c.post("/programs", json={
@@ -177,7 +182,8 @@ assert c.get(f"/secrets/{g2}").json()["text"] == same_text  # 同文字另一份
 
 # 主工作区"丢失"：新库 + 同一备份保管资料，在空工作区按备份编号恢复
 # （演示与主服务一同部署的备份服务保管同一份 vault 资料）
-app2 = create_app("/tmp/smoke_subtitle_restored.db", app.state.vault.root)
+RESTORED_DB = os.path.join(SMOKE_DIR, "restored.db")
+app2 = create_app(RESTORED_DB, app.state.vault.root)
 c2 = TestClient(app2)
 with c2:
     r = c2.post(f"/secret-backups/{bid}/restore")
@@ -193,7 +199,7 @@ with c2:
 needle = same_text.encode("utf-8")
 import pathlib
 retained = list(pathlib.Path(app.state.vault.root).rglob("*")) + \
-           [pathlib.Path("/tmp/smoke_subtitle.db")]
+           [pathlib.Path(SMOKE_DB)]
 leaks = [str(p) for p in retained if p.is_file() and needle in p.read_bytes()]
 assert not leaks, f"撤回原文仍可从保留资料还原: {leaks}"
 print(f"取证扫描: 撤回稿原文字节在 {len(retained)} 份保留资料中均不可还原")

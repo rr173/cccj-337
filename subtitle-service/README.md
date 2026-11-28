@@ -16,10 +16,14 @@ SUBTITLE_DB=/tmp/sub.db VAULT_DIR=/var/lib/subtitle/vault \
 # 独立部署的密稿备份服务（可与主服务分开运行/分开保管磁盘）
 VAULT_DIR=/var/lib/subtitle/vault \
   .venv/bin/uvicorn app.backup_service:app --host 0.0.0.0 --port 8001
-# 测试（含协作并发/撤回/采纳竞争/重启持久化/密稿加密粉碎/崩溃恢复）
+# 独立部署的字幕委外译制服务（与主服务共用同一 SQLite 工作区）
+SUBTITLE_DB=/tmp/sub.db \
+  .venv/bin/uvicorn app.outsource_service:app --host 0.0.0.0 --port 8002
+# 测试（含协作并发/撤回/采纳竞争/重启持久化/密稿加密粉碎/崩溃恢复/委外并发）
 .venv/bin/python -m pytest -q
 # 按需求叙事走一遍完整流程
 .venv/bin/python scripts/smoke.py
+.venv/bin/python scripts/outsource_smoke.py
 ```
 
 环境变量：`SUBTITLE_DB` 主工作区 SQLite；`VAULT_DIR` 密稿保管目录
@@ -274,6 +278,98 @@ flock）串行化；备份/墓碑库用 DELETE 日志模式并保证连接关闭
 `GET /backups`、`GET /backups/{bid}`、`GET /backups/{bid}/download`、
 `GET /tombstones`、`POST /admin/reconcile`。
 
+## 字幕委外译制（独立服务）
+
+`app/outsource_service.py`，默认端口 8002，**可单独启动**，与既有直播字幕
+服务共用同一个 SQLite 工作区（`SUBTITLE_DB`）。委外记录完全归本服务管理，
+直播稿仍由既有的改稿（`PATCH /splits/{id}`）与草稿采纳（`POST /splits/{id}/adopt`）
+流程维护；本服务只读取拆段的原文与 `live_version`。
+
+### 预算与报价
+
+* 制片为节目**设定一次**预算，单位**分**，必须为非负整数；设定后不可修改
+  （同值重复设定幂等）。未设预算的节目不能派单。
+* 译单中每项报价必须为**正整数分**。
+* 金额三态：`budget_cents`（预算）、`held_cents`（占用＝OPEN/SUBMITTED 报价和）、
+  `payable_cents`（应付＝ACCEPTED 报价和）；`available_cents = 预算 − 占用 − 应付`。
+* 派单**整单当场足额**：整单报价和 ≤ 当前可用，否则整单拒绝，不占用任何分。
+* 退回 / 取消 / 超时 / 版本失效立即释放该项报价，余额可马上用于其他派单；
+  验收把该项报价转为应付，**应付不会**因之后改稿、取消整单或重新派单而扣回。
+  本服务只记录应付，不对接实际支付。
+
+### 译单与失效规则
+
+派单时指定一名译者、一个目标语言、一个**晚于派单时刻**的交稿截止时刻，以及
+同一节目内若干互不相同的拆段及各自报价。每项**锁定派单时刻的原文与
+直播稿版本**（`source_text`、`source_live_version`），译者可凭项编号查到自己
+接单时的原文。
+
+* 同一拆段、同一直播稿版本、同一目标语言，最多只能有一份有效委外
+  （`OPEN/SUBMITTED`）或已验收译文（`ACCEPTED`）；由数据库部分唯一索引兜底。
+* 冲突 / 拆段不属于该节目 / 余额不足 / 同一单内重复拆段 → **整单拒绝**，无部分落库。
+* 译者可**逐项**送审；制片可逐项**验收 / 退回**已送审译文，也可**取消整单的
+  未验收部分**（已验收项不受影响）。
+* 到截止时刻仍未送审的项**失效**（`EXPIRED`）；按时送审的项在截止后仍可验收。
+* **直接改稿或草稿采纳推进了某拆段的 `live_version`** 时，该拆段旧版本上尚未
+  验收的委外**立即失效**（`VOID`，已送审的也不能再验收）。这由 SQLite 触发器
+  在推进版本的同一事务内完成，服务读写在事务内再做一次惰性核对，两条路径都以
+  服务最终落定的数据为准；已验收项不受影响，旧版已验收仍可追账。
+* 身份使用本地预设：制片 `producer`；译者 `translator_es` / `translator_en` /
+  `translator_fr`（可用 `POST /accounts` 增加）。译者只能查看和操作派给自己的译单。
+
+### 操作号（幂等）
+
+所有变更请求都带 `op_no`。以 `(身份, 操作号)` 为幂等键：**同号同载荷**重试
+取回首次结果（包括首次的业务失败结果），**同号换载荷** 409。结果与操作记录
+在同一个 `BEGIN IMMEDIATE` 事务内落盘，服务重启后仍然有效。
+
+### 端点
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET  | `/health` | 存活 |
+| GET  | `/accounts` | 本地预设身份 |
+| POST | `/accounts` | 新增身份（`op_no`、`username`、`role`） |
+| PUT  | `/programs/{pid}/budget` | 制片设定预算 `{producer, op_no, budget_cents}` |
+| GET  | `/programs/{pid}/budget` | 预算三态 |
+| POST | `/orders` | 派单 `{producer, op_no, program_id, translator, target_lang, deadline, items:[{split_id, quote_cents}]}` |
+| GET  | `/orders?actor=` | 译单列表（译者只见自己的） |
+| GET  | `/orders/{oid}?actor=` | 译单详情 |
+| POST | `/orders/{oid}/cancel` | 取消整单未验收部分 `{producer, op_no}` |
+| GET  | `/items?actor=` | 委外项列表（可按 program/status/lang/order 过滤） |
+| GET  | `/items/{iid}?actor=` | 单项详情（含接单时原文） |
+| POST | `/items/{iid}/submit` | 译者送审 `{translator, op_no, text}` |
+| POST | `/items/{iid}/accept` | 制片验收 `{producer, op_no}` |
+| POST | `/items/{iid}/return` | 制片退回 `{producer, op_no, reason}` |
+| GET  | `/programs/{pid}/report` | 制片查询：预算三态、各项原稿版本/结果/报价、应付台账 |
+| GET  | `/programs/{pid}/deliverables?lang=` | 指定语言中**与当前直播稿版本相符**的已验收译文 |
+| GET  | `/splits/{sid}/translation?lang=` | 单个拆段当前版本的已验收译文 |
+
+`deadline` 接受整数毫秒或 ISO-8601 时间字符串；一律按 UTC 解释，必须晚于派单时刻。
+
+项状态：`OPEN` → `SUBMITTED` → `ACCEPTED` / `RETURNED`；`EXPIRED`（超时未送审）、
+`CANCELLED`（整单取消）、`VOID`（直播稿版本推进）。
+
+### 并发与重启
+
+* 同一进程内所有读写在全局写锁 + `BEGIN IMMEDIATE` 事务内串行化；两个独立
+  启动的委外实例（各自连接）共用同一 SQLite 时，同样由数据库写锁与唯一约束
+  保证不超支、不重复计应付、同一操作号只落定一次。
+* 派单、改稿、验收、超时并发时以**服务实际落定的顺序**为准：要么验收成功
+  （随后改稿只会让它成为旧版已验收、不进当前交付），要么版本先推进使验收被拒。
+* 全部状态、操作账本、触发器都在 SQLite 工作区里，重启后核对与续办不受影响。
+
+### 与既有工作区的关系
+
+启动委外服务时幂等新建 `outsource_accounts`、`outsource_budgets`、
+`outsource_orders`、`outsource_items`、`outsource_ops` 五张表与相关索引，并
+安装一个只作用于 `splits.live_version` 推进的触发器；不修改任何既有表结构或
+稿件/窗口记录。既有节目/台词/窗口协议照常可用。
+
+委外独立服务另有 `GET /health`；密稿备份独立服务另有 `GET /backups` 等，
+详见上文密稿托管一节。
+
+
 ## 主要端点一览
 
 | 方法 | 路径 | 说明 |
@@ -302,3 +398,9 @@ flock）串行化；备份/墓碑库用 DELETE 日志模式并保证连接关闭
 | POST | `/windows/{wid}/return` | 完全未播证明并交回 |
 | GET | `/programs/{pid}/report` | 制片四象限查询 |
 | GET | `/programs/{pid}/schedule` | 可更正稿段当前节目钟排期 |
+| PUT  | `/programs/{pid}/budget` | 制片设定节目委外预算（分） |
+| POST | `/orders` | 派发委外译单（锁定原文与直播稿版本） |
+| POST | `/items/{iid}/submit` | 译者逐项送审 |
+| POST | `/items/{iid}/accept` | 制片逐项验收，转为应付 |
+| POST | `/items/{iid}/return` | 制片逐项退回，释放报价 |
+| GET  | `/programs/{pid}/deliverables` | 当前直播稿版本的已验收译文 |
